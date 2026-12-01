@@ -55,6 +55,7 @@ impl DwgWriter {
     /// - The document contains invalid data
     pub fn write_to_file<P: AsRef<Path>>(path: P, document: &CadDocument) -> Result<()> {
         validate_unknown_records(document)?;
+        validate_xdata_sizes(document)?;
         let file = File::create(path)?;
         let writer = BufWriter::new(file);
         Self::write_to_writer(writer, document)
@@ -63,6 +64,7 @@ impl DwgWriter {
     /// Write a DWG file to any `Write + Seek` output.
     pub fn write_to_writer<W: Write + Seek>(mut output: W, document: &CadDocument) -> Result<()> {
         validate_unknown_records(document)?;
+        validate_xdata_sizes(document)?;
         if document.version == DxfVersion::AC1009 {
             let bytes = crate::io::dwg::r12::write_document(document)?;
             output.write_all(&bytes)?;
@@ -303,6 +305,65 @@ pub(crate) fn prepare_active_viewport_elevation(document: &mut std::borrow::Cow<
             }
         }
     }
+}
+
+/// A DWG extended-data block is framed by a signed 16-bit size, so one
+/// application's XDATA on one object holds at most `i16::MAX` bytes. The
+/// object writer leaves a larger record out (it cannot be framed), so it is
+/// refused here instead of disappearing from the file without a word (#842).
+fn validate_xdata_sizes(document: &CadDocument) -> Result<()> {
+    if document.version == DxfVersion::AC1009 {
+        return Ok(());
+    }
+    let wide = document.version >= DxfVersion::AC1021;
+    let code_page = crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page);
+    let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
+    let check = |handle: Handle, xdata: &crate::xdata::ExtendedData| -> Result<()> {
+        for record in xdata.records() {
+            // Records of an application with no APPID are not written at all.
+            if document.app_ids.get(&record.application_name).is_none() {
+                continue;
+            }
+            let size = crate::io::dwg::eed_codec::encode_values_with_encoding(
+                wide,
+                &record.values,
+                encoding,
+                code_page,
+                |name| {
+                    document
+                        .layers
+                        .get(name)
+                        .map(|layer| layer.handle.value())
+                        .unwrap_or(0)
+                },
+            )
+            .len();
+            if size > i16::MAX as usize {
+                return Err(DxfError::Encoding(format!(
+                    "XDATA for application {} on handle {:#X} encodes to {} bytes; \
+                     a DWG extended-data block holds at most {}",
+                    record.application_name,
+                    handle.value(),
+                    size,
+                    i16::MAX
+                )));
+            }
+        }
+        Ok(())
+    };
+    for entity in document.entities() {
+        let common = entity.common();
+        check(common.handle, &common.extended_data)?;
+        if let crate::entities::EntityType::Insert(insert) = entity {
+            for attribute in &insert.attributes {
+                check(attribute.common.handle, &attribute.common.extended_data)?;
+            }
+        }
+    }
+    for (handle, xdata) in &document.object_xdata {
+        check(*handle, xdata)?;
+    }
+    Ok(())
 }
 
 fn validate_unknown_records(document: &CadDocument) -> Result<()> {
